@@ -450,6 +450,32 @@ int main() {
         check(parsed["summary"]["issues"] == 0 && parsed["summary"]["questions"] == 2,
               "Parse generated AMI-style settings");
         check(plan_import(capture, original)["patches"].empty(), "Unedited roundtrip proposes zero writes");
+        {
+            // A partial import: questions left out of the script keep their current value.
+            auto partial_full = workspace / L"partial-full.txt";
+            edit_script(original, partial_full, 2, "200");
+            auto partial_bytes = read_file(partial_full);
+            const std::string partial_text(partial_bytes.begin(), partial_bytes.end());
+            const auto first_question = partial_text.find("Setup Question");
+            const auto second_question = partial_text.find("Setup Question", first_question + 1);
+            check(first_question != std::string::npos && second_question != std::string::npos,
+                  "Partial import fixture holds two questions");
+            write_file(workspace / L"partial-second-only.txt",
+                       text(partial_text.substr(0, first_question) + partial_text.substr(second_question)));
+            auto partial_plan = plan_import(capture, workspace / L"partial-second-only.txt");
+            check(partial_plan["patches"].size() == 1 && partial_plan["patches"][0]["token"] == 2 &&
+                      partial_plan["patches"][0]["after"] == 200,
+                  "A script with a question removed imports only the questions it still holds");
+            write_file(workspace / L"partial-unchanged-only.txt", text(partial_text.substr(0, second_question)));
+            check(plan_import(capture, workspace / L"partial-unchanged-only.txt")["patches"].empty(),
+                  "Removing the changed question leaves nothing to write");
+            auto commented_text = partial_text;
+            commented_text.insert(first_question, "//");
+            write_file(workspace / L"partial-commented.txt", text(commented_text));
+            auto commented_plan = plan_import(capture, workspace / L"partial-commented.txt");
+            check(commented_plan["patches"].size() == 1 && commented_plan["patches"][0]["token"] == 2,
+                  "A writable question commented out keeps its current value");
+        }
         auto baseline = sha256(read_file(original));
         auto equals_capture = workspace / L"equals-labels", equals_script = workspace / L"equals.txt",
              equals_edit = workspace / L"equals-edited.txt";

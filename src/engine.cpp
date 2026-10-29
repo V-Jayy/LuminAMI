@@ -289,7 +289,9 @@ Json plan_import(const std::filesystem::path& capture, const std::filesystem::pa
         const auto original = it->second;
         if (q["name"] != original["name"] || q["offset"] != original["offset"] ||
             q["width"] != original["width"] || q.value("signed", false) != original.value("signed", false) ||
-            q["commented"].get<bool>() == original["writable"].get<bool>())
+            // A writable question may be commented out to leave it as it is; a read-only one may never be activated.
+            (q["commented"].get<bool>() == original["writable"].get<bool>() &&
+             !(q["commented"].get<bool>() && original["writable"].get<bool>())))
             throw Error("Question identity or activation was altered for token " +
                         std::to_string(q["token"].get<uint64_t>()) + " (" +
                         original["name"].get<std::string>() + ")");
@@ -427,8 +429,7 @@ Json plan_import(const std::filesystem::path& capture, const std::filesystem::pa
                            {"before", original["raw_value"]},
                            {"after", value}});
     }
-    if (!known.empty())
-        throw Error("Questions were removed from the script");
+    // Questions removed from the script (or commented out) are a partial import: they keep their current value.
     Json variables = Json::array();
     for (const auto& v : manifest["variables"]) {
         auto key = v["guid"].get<std::string>() + ":" + v["name"].get<std::string>();

@@ -250,8 +250,7 @@ Json script_diff(const std::filesystem::path& before, const std::filesystem::pat
                                {"after", q["value"]}});
         known.erase(it);
     }
-    if (!known.empty())
-        throw Error("Questions were removed");
+    // Questions missing from the edited script keep their current value (partial import).
     return {{"hii_crc32", left["hii_crc32"]}, {"changes", changes}, {"writes_firmware", false}};
 }
 void edit_script(const std::filesystem::path& input, const std::filesystem::path& output, uint64_t token,

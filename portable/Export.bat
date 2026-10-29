@@ -4,10 +4,19 @@ title LuminAMI portable export
 set "HERE=%~dp0"
 if not exist "%HERE%LuminAMI.exe" (
     echo LuminAMI.exe is not next to this file.
-    echo Extract the whole ZIP into a folder first, then run Export.bat from there.
+    echo Copy the whole LuminAMI-portable folder to your Desktop or a USB drive, then run Export.bat from there.
     pause
     exit /b 1
 )
+rem A folder still inside the ZIP (or on a read-only disc) cannot take the export files, so check before asking for administrator rights.
+(echo test)> "%HERE%.write-test" 2>nul
+if not exist "%HERE%.write-test" (
+    echo This folder is read only, so the export files cannot be saved here.
+    echo Copy the whole LuminAMI-portable folder to your Desktop or a USB drive, then run Export.bat from there.
+    pause
+    exit /b 1
+)
+del "%HERE%.write-test" >nul 2>&1
 "%SystemRoot%\System32\fltmc.exe" >nul 2>&1
 if errorlevel 1 (
     echo Asking Windows for administrator rights...
@@ -25,7 +34,7 @@ for /f "usebackq delims=" %%i in (`powershell.exe -NoProfile -Command "Get-Date 
 set "OUT=%HERE%export-%STAMP%"
 mkdir "%OUT%"
 if errorlevel 1 (
-    echo Could not create "%OUT%". Move this folder somewhere writable and try again.
+    echo Could not create "%OUT%". Copy the folder somewhere writable and try again.
     pause
     exit /b 1
 )

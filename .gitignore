@@ -20,3 +20,4 @@ benchmark-*/
 *.pdb
 *.ilk
 *.res
+portable/LuminAMI.exe
