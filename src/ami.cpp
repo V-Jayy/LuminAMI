@@ -228,7 +228,9 @@ class AmiSession {
         const auto before = variable(name, guid);
         auto packet = invoke(protocol::set_variable(physical_, name, guid, attributes, data));
         auto status = (read_le(packet, 0, 4) & 0xff00) >> 8;
-        if (status == 0x9a) {
+        // 0x87 is EFI_DEVICE_ERROR: some boards answer it for a variable (SaSetup, CpuSetup) that the SMI write service
+        // will not store but the OS service will, so it gets the same guarded second route as a security refusal.
+        if (status == 0x9a || status == 0x87) {
             // AMI's SMI write service and UEFI Runtime Services have independent
             // access policies on some boards. Try the documented OS service only
             // when both readers confirm the exact unchanged ordinary variable.
@@ -243,6 +245,11 @@ class AmiSession {
                 runtime_written_.insert(guid + ":" + name);
                 return;
             } catch (const std::exception& e) {
+                // The original answer stays first in the text (callers read the variable and status from it).
+                if (status == 0x87)
+                    throw FirmwareError("AMI SetVariable failed for " + name + " (firmware status " +
+                                            std::to_string(status) + "); Windows UEFI write also failed: " + e.what(),
+                                        static_cast<uint32_t>(status));
                 // Same text as ever; the type lets a supplied BIOS password be tried once.
                 throw SetupPasswordRequired("AMI SetVariable rejected for " + name +
                                                 " (EFI_SECURITY_VIOLATION, firmware status 154 / 0x9A); " +
