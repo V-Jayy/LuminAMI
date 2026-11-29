@@ -17,6 +17,13 @@ struct Error : std::runtime_error {
 struct FirmwareWriteBlocked : Error {
     using Error::Error;
 };
+// The GENERICDRV driver service could not be made because one is already there (ISSUES.md A9). `code` is the
+// internal code the app maps to its support code: BIOS_DRIVER_IN_USE (another program's service, still there),
+// BIOS_DRIVER_LEFTOVER (Lumin's own service from an earlier run that could not be stopped or removed).
+struct DriverServiceBusy : Error {
+    std::string code;
+    DriverServiceBusy(const std::string& message, std::string value) : Error(message), code(std::move(value)) {}
+};
 // A request the firmware answered with a status code (AMI numbering).
 struct FirmwareError : Error {
     uint32_t status;
