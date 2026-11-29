@@ -4,7 +4,9 @@
 #include <Windows.h>
 #include "core.hpp"
 #include "drivers.hpp"
+#include <algorithm>
 #include <chrono>
+#include <cwctype>
 #include <thread>
 #include <set>
 #include <memory>
@@ -20,6 +22,107 @@ struct ServiceHandle {
     }
     ServiceHandle(const ServiceHandle&) = delete;
 };
+// The display name every LuminAMI session gives the GENERICDRV service it creates: how a leftover is known as Lumin's.
+constexpr wchar_t ServiceDisplayName[] = L"LuminAMI temporary AMI transport";
+std::wstring folded(std::wstring value) {
+    for (auto& c : value)
+        c = static_cast<wchar_t>(towlower(c));
+    return value;
+}
+// The file a service's ImagePath names: "\??\C:\x\a.sys", "\\?\C:\x\a.sys" or a quoted path, without the prefix.
+std::wstring image_file(std::wstring raw) {
+    if (!raw.empty() && raw.front() == L'"') {
+        raw.erase(0, 1);
+        const auto quote = raw.find(L'"');
+        if (quote != std::wstring::npos)
+            raw.resize(quote);
+    }
+    if (raw.rfind(L"\\??\\", 0) == 0 || raw.rfind(L"\\\\?\\", 0) == 0)
+        raw.erase(0, 4);
+    return raw;
+}
+// Only the file name of another program's driver goes into the message (never its folder: it can hold a user name).
+std::string file_name_of(const std::wstring& path) {
+    const auto cut = path.find_last_of(L"\\/");
+    auto name = utf8(cut == std::wstring::npos ? path : path.substr(cut + 1));
+    if (name.size() > 64)
+        name.resize(64);
+    return name.empty() ? std::string("an unknown driver file") : name;
+}
+bool wait_until_stopped(SC_HANDLE service) {
+    for (int attempt = 0; attempt < 30; ++attempt) {
+        SERVICE_STATUS status{};
+        if (!QueryServiceStatus(service, &status))
+            return false;
+        if (status.dwCurrentState == SERVICE_STOPPED)
+            return true;
+        std::this_thread::sleep_for(std::chrono::milliseconds(100));
+    }
+    return false;
+}
+// ISSUES.md A9: the old refusal ("close other AMI utilities") came after Lumin itself had been closed or had
+// crashed mid-read. A GENERICDRV that Lumin made (its display name, or the very driver file this session loads)
+// is stopped and removed, unless a running Lumin step still has its device open; another program's is never
+// touched and is named by its driver file. Returns once no GENERICDRV service exists.
+void clear_leftover_service(SC_HANDLE scm, const std::filesystem::path& driver) {
+    SC_HANDLE raw = OpenServiceW(scm, L"GENERICDRV", SERVICE_QUERY_CONFIG | SERVICE_QUERY_STATUS | SERVICE_STOP | DELETE);
+    if (!raw) {
+        const auto error = GetLastError();
+        if (error == ERROR_SERVICE_DOES_NOT_EXIST)
+            return;
+        throw Error("Cannot verify GENERICDRV ownership (Windows error " + std::to_string(error) + ")");
+    }
+    ServiceHandle service(raw);
+    DWORD needed = 0;
+    QueryServiceConfigW(service.value, nullptr, 0, &needed);
+    std::vector<uint8_t> buffer(std::max<size_t>(needed, sizeof(QUERY_SERVICE_CONFIGW)));
+    auto* config = reinterpret_cast<QUERY_SERVICE_CONFIGW*>(buffer.data());
+    if (!QueryServiceConfigW(service.value, config, static_cast<DWORD>(buffer.size()), &needed))
+        throw Error("Cannot verify GENERICDRV ownership (Windows error " + std::to_string(GetLastError()) + ")");
+    const std::wstring display = config->lpDisplayName ? config->lpDisplayName : L"";
+    const std::wstring image = image_file(config->lpBinaryPathName ? config->lpBinaryPathName : L"");
+    std::error_code same_error;
+    const bool same_file = !image.empty() && std::filesystem::equivalent(std::filesystem::path(image), driver, same_error) && !same_error;
+    const bool ours = display == ServiceDisplayName || same_file || (!image.empty() && folded(image) == folded(driver.wstring()));
+    if (!ours)
+        throw DriverServiceBusy("GENERICDRV belongs to another program (driver " + file_name_of(image) +
+                                    "); close that program or restart the PC, then read the BIOS again",
+                                "BIOS_DRIVER_IN_USE");
+    SERVICE_STATUS status{};
+    if (QueryServiceStatus(service.value, &status) && status.dwCurrentState != SERVICE_STOPPED) {
+        // A session opens the device exclusively: if it cannot be opened, a Lumin step is using it right now.
+        HANDLE device = CreateFileW(L"\\\\.\\Global\\GENERICDRV", GENERIC_READ | GENERIC_WRITE, 0, nullptr, OPEN_EXISTING,
+                                    FILE_ATTRIBUTE_NORMAL, nullptr);
+        if (device == INVALID_HANDLE_VALUE && GetLastError() != ERROR_FILE_NOT_FOUND && GetLastError() != ERROR_PATH_NOT_FOUND)
+            throw DriverServiceBusy("Lumin's AMI driver is in use by another Lumin BIOS step; wait for it to finish, then read the BIOS again",
+                                    "BIOS_DRIVER_LEFTOVER");
+        if (device != INVALID_HANDLE_VALUE)
+            CloseHandle(device);
+        ControlService(service.value, SERVICE_CONTROL_STOP, &status);
+        if (!wait_until_stopped(service.value))
+            throw DriverServiceBusy("Lumin's AMI driver from an earlier run could not be stopped; restart the PC, then read the BIOS again",
+                                    "BIOS_DRIVER_LEFTOVER");
+    }
+    if (!DeleteService(service.value) && GetLastError() != ERROR_SERVICE_MARKED_FOR_DELETE)
+        throw DriverServiceBusy("Lumin's AMI driver from an earlier run could not be removed (Windows error " +
+                                    std::to_string(GetLastError()) + "); restart the PC, then read the BIOS again",
+                                "BIOS_DRIVER_LEFTOVER");
+    // The service goes once its last handle is closed.
+    CloseServiceHandle(service.value);
+    service.value = nullptr;
+    for (int attempt = 0; attempt < 30; ++attempt) {
+        SC_HANDLE again = OpenServiceW(scm, L"GENERICDRV", SERVICE_QUERY_STATUS);
+        if (!again) {
+            if (GetLastError() == ERROR_SERVICE_DOES_NOT_EXIST)
+                return;
+            break;
+        }
+        CloseServiceHandle(again);
+        std::this_thread::sleep_for(std::chrono::milliseconds(100));
+    }
+    throw DriverServiceBusy("Lumin's AMI driver from an earlier run is waiting to be removed by Windows; restart the PC, then read the BIOS again",
+                            "BIOS_DRIVER_LEFTOVER");
+}
 class AmiSession {
     SC_HANDLE service_ = nullptr;
     HANDLE device_ = INVALID_HANDLE_VALUE;
@@ -105,21 +208,23 @@ class AmiSession {
                 OpenSCManagerW(nullptr, nullptr, SC_MANAGER_CONNECT | SC_MANAGER_CREATE_SERVICE));
             if (!scm.value)
                 throw Error("Cannot open Service Control Manager");
-            SC_HANDLE previous = OpenServiceW(scm.value, L"GENERICDRV", SERVICE_QUERY_STATUS);
-            if (previous) {
-                CloseServiceHandle(previous);
-                throw Error("GENERICDRV already exists; close other AMI utilities before capture");
-            }
-            if (GetLastError() != ERROR_SERVICE_DOES_NOT_EXIST)
-                throw Error("Cannot verify GENERICDRV ownership");
             auto absolute = std::filesystem::absolute(driver);
-            service_ = CreateServiceW(scm.value, L"GENERICDRV", L"LuminAMI temporary AMI transport",
+            // A GENERICDRV left behind by an earlier Lumin run (the app was closed or crashed mid-read) is removed
+            // first; another program's is never touched (ISSUES.md A9).
+            clear_leftover_service(scm.value, absolute);
+            service_ = CreateServiceW(scm.value, L"GENERICDRV", ServiceDisplayName,
                                       SERVICE_START | SERVICE_STOP | DELETE | SERVICE_QUERY_STATUS,
                                       SERVICE_KERNEL_DRIVER, SERVICE_DEMAND_START, SERVICE_ERROR_NORMAL,
                                       absolute.c_str(), nullptr, nullptr, nullptr, nullptr, nullptr);
-            if (!service_)
-                throw Error("Cannot create AMI driver service (Windows error " +
-                            std::to_string(GetLastError()) + ")");
+            if (!service_) {
+                const auto error = GetLastError();
+                // Another program made GENERICDRV between the check above and here.
+                if (error == ERROR_SERVICE_EXISTS || error == ERROR_SERVICE_MARKED_FOR_DELETE || error == ERROR_DUPLICATE_SERVICE_NAME)
+                    throw DriverServiceBusy("GENERICDRV was just created by another program (Windows error " + std::to_string(error) +
+                                                "); close other BIOS or AMI tools, then read the BIOS again",
+                                            "BIOS_DRIVER_IN_USE");
+                throw Error("Cannot create AMI driver service (Windows error " + std::to_string(error) + ")");
+            }
             owns_service_ = true;
             if (!StartServiceW(service_, 0, nullptr))
                 throw Error("Windows could not load the AMI driver (error " + std::to_string(GetLastError()) +
