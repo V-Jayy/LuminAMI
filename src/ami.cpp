@@ -83,7 +83,18 @@ void clear_leftover_service(SC_HANDLE scm, const std::filesystem::path& driver) 
     const std::wstring image = image_file(config->lpBinaryPathName ? config->lpBinaryPathName : L"");
     std::error_code same_error;
     const bool same_file = !image.empty() && std::filesystem::equivalent(std::filesystem::path(image), driver, same_error) && !same_error;
-    const bool ours = display == ServiceDisplayName || same_file || (!image.empty() && folded(image) == folded(driver.wstring()));
+    const bool lumins = display == ServiceDisplayName || same_file || (!image.empty() && folded(image) == folded(driver.wstring()));
+    // A GENERICDRV that is stopped and names one of AMI's own drivers is a leftover nobody is using: AMI's tools (SCEWIN, AFU, and
+    // the SCEWIN that Lumin itself ran before LuminAMI) make this service when they start and delete it when they exit, so one that
+    // was closed or crashed mid-run leaves it registered, stopped, through every restart. Customers hit that as "another program is
+    // using the BIOS driver (amifldrv64.sys / amigendrv64.sys)" seconds after boot with nothing else open (error reports, 2026-12).
+    // Removing a stopped registration loads or unloads nothing, and the next AMI tool makes its own again. A running one is in use
+    // and stays another program's.
+    SERVICE_STATUS current{};
+    const bool stopped = QueryServiceStatus(service.value, &current) && current.dwCurrentState == SERVICE_STOPPED;
+    const std::wstring driver_name = folded(std::filesystem::path(image).filename().wstring());
+    const bool stale_ami = stopped && (driver_name == L"amifldrv64.sys" || driver_name == L"amigendrv64.sys");
+    const bool ours = lumins || stale_ami;
     if (!ours)
         throw DriverServiceBusy("GENERICDRV belongs to another program (driver " + file_name_of(image) +
                                     "); close that program or restart the PC, then read the BIOS again",
